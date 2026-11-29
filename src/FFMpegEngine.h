@@ -68,6 +68,10 @@ public:
 			clonedData->_timestampDiscontinuityCount = _timestampDiscontinuityCount;
 			clonedData->_discontinuities = _discontinuities;
 			clonedData->_ioEndOfFile = _ioEndOfFile;
+			clonedData->_readRateLagSeconds = _readRateLagSeconds;
+			clonedData->_readRateLagPts = _readRateLagPts;
+			clonedData->_readRateLagTime = _readRateLagTime;
+			clonedData->_lastReadRateLagStoredTime = _lastReadRateLagStoredTime;
 
 			clonedData->_signal = _signal;
 
@@ -86,13 +90,52 @@ public:
 		}
 
 		static constexpr int32_t maxErrorsStored = 50;
-		void pushErrorMessage(const std::string& errorMessage)
+		// Ritorna true se il messaggio è stato memorizzato in _errorMessages, false se è stato scartato
+		// (oggi succede solo per i messaggi 'Resumed reading at pts' troppo ravvicinati, vedi sotto)
+		bool pushErrorMessage(const std::string& errorMessage)
 		{
 			std::unique_lock locker(_callbackDataMutex);
+			const std::string lowerErrorMessage = StringUtils::lowerCase(errorMessage);
+
+			// [aist#0:1/aac @ 0x5bf18afbc5c0] Resumed reading at pts 3231.187 with rate 1.050 after a lag of 93.723s
+			// Scenario:
+			// Il messaggio è generato da -readrate/-readrate_catchup: ffmpeg è rimasto indietro rispetto al tempo reale
+			// di 'lag' secondi e riprende a leggere alla velocità 'rate' per recuperare.
+			// Un messaggio con lag piccolo (es. 0.3s) è normale e transitorio.
+			// Abbiamo visto invece lo scenario in cui il pts rimane fermo (es. 3231.187) e il lag cresce esattamente
+			// quanto il tempo reale (+0.32s ogni 0.32s, fino a oltre 90s): lo stream non riceve più pacchetti e il
+			// catchup (1.05) non può recuperare nulla. In questo caso serve un restart: lo decide FFMPEGEncoderDaemons
+			// se il lag supera monitoring.readRateLag.maxLagInSeconds (vedi getReadRateLagSeconds).
+			// Quando ffmpeg è in ritardo il messaggio arriva ~3 volte al secondo: per non riempire _errorMessages
+			// (max 50) e scartare errori più significativi, ne memorizziamo al massimo uno ogni _readRateLagStoreInterval.
+			if (lowerErrorMessage.find("resumed reading at pts") != std::string::npos)
+			{
+				static const std::regex readRateLagRegex(
+					R"(resumed reading at pts (-?[0-9.]+) with rate [0-9.]+ after a lag of ([0-9.]+)s)");
+				if (std::smatch match; std::regex_search(lowerErrorMessage, match, readRateLagRegex))
+				{
+					try
+					{
+						// non salviamo il rate
+						_readRateLagPts = std::stod(match[1].str());
+						_readRateLagSeconds = std::stod(match[2].str());
+						_readRateLagTime = std::chrono::steady_clock::now();
+					}
+					catch (...)
+					{
+						// formato numerico inatteso: ignoriamo il valore
+					}
+				}
+
+				const auto now = std::chrono::steady_clock::now();
+				if (_lastReadRateLagStoredTime && now - *_lastReadRateLagStoredTime < _readRateLagStoreInterval)
+					return false;
+				_lastReadRateLagStoredTime = now;
+			}
+
 			if (_errorMessages.size() >= maxErrorsStored)
 				_errorMessages.pop();
 			_errorMessages.push(errorMessage);
-			const std::string lowerErrorMessage = StringUtils::lowerCase(errorMessage);
 			if (!_urlForbidden && lowerErrorMessage.find("403 forbidden") != std::string::npos)
 				_urlForbidden = true;
 			if (!_urlNotFound && lowerErrorMessage.find("404 not found") != std::string::npos)
@@ -103,7 +146,10 @@ public:
 				_tlsError = true;
 			if (!_openResourceError && lowerErrorMessage.find("unable to open resource") != std::string::npos)
 				_openResourceError = true;
-			if (!_segmentFailedTooManyTimes && regex_match(lowerErrorMessage, std::regex("Segment .* failed too many times, skipping")))
+			// [hls @ 0x...] Segment 123 of playlist 0 failed too many times, skipping
+			// regex_search (e non regex_match) perchè il messaggio contiene anche il prefisso data/pattern e il contesto ffmpeg;
+			// pattern in minuscolo perchè confrontato con lowerErrorMessage
+			if (!_segmentFailedTooManyTimes && regex_search(lowerErrorMessage, std::regex("segment .* failed too many times, skipping")))
 				_segmentFailedTooManyTimes = true;
 			// [vist#0:4/h264 @ 0x55562ce99140] timestamp discontinuity (stream id=3): -20048800, new offset= 82
 			// [aist#0:0/aac @ 0x55562ced7800] timestamp discontinuity (stream id=0): 20048803, new offset= -20048721
@@ -145,6 +191,8 @@ public:
 				while (!_ioEndOfFile.empty() && now - _ioEndOfFile.front() > _ioEndOfFileTimeWindow)
 					_ioEndOfFile.pop_front();
 			}
+
+			return true;
 		}
 
 		void addFilterEvent(const std::string& name)
@@ -211,6 +259,10 @@ public:
 			_timestampDiscontinuityCount = 0;
 			_discontinuities.clear();
 			_ioEndOfFile.clear();
+			_readRateLagSeconds = 0.0;
+			_readRateLagPts = 0.0;
+			_readRateLagTime = std::nullopt;
+			_lastReadRateLagStoredTime = std::nullopt;
 
 			_signal = std::nullopt;
 
@@ -250,6 +302,15 @@ public:
 			root["timestampDiscontinuityCount"] = _timestampDiscontinuityCount;
 			root[std::format("timestampDiscontinuityCount in {} seconds", _timestampDiscontinuitiTimeWindow)] = _discontinuities.size();
 			root[std::format("ioEndOfFileCount in {} seconds", _ioEndOfFileTimeWindow)] = _ioEndOfFile.size();
+			if (_readRateLagTime)
+			{
+				root["readRateLagSeconds"] = _readRateLagSeconds;
+				root["readRateLagPts"] = _readRateLagPts;
+				root["readRateLagAgeInSeconds"] = std::chrono::duration_cast<std::chrono::seconds>(
+					std::chrono::steady_clock::now() - *_readRateLagTime).count();
+			}
+			else
+				root["readRateLagSeconds"] = nullptr;
 			root["signal"] = this->_signal ? *this->_signal : -1;
 			root["finished"] = *_finished;
 			if (_startTime && _endTime)
@@ -384,6 +445,23 @@ public:
 			return _ioEndOfFile.size();
 		}
 
+		// Ritorna il lag (secondi) dell'ultimo messaggio 'Resumed reading at pts' solo se ricevuto negli ultimi maxAge.
+		// Se i messaggi smettono di arrivare (ffmpeg ha recuperato), un lag vecchio non deve causare un restart.
+		std::optional<double> getReadRateLagSeconds(const std::chrono::seconds maxAge = std::chrono::seconds(10))
+		{
+			std::shared_lock locker(_callbackDataMutex);
+			if (!_readRateLagTime || std::chrono::steady_clock::now() - *_readRateLagTime > maxAge)
+				return std::nullopt;
+			return _readRateLagSeconds;
+		}
+
+		// pts dell'ultimo messaggio 'Resumed reading at pts' (solo per i log)
+		double getReadRateLagPts()
+		{
+			std::shared_lock locker(_callbackDataMutex);
+			return _readRateLagPts;
+		}
+
 		double getBitRateKbps()
 		{
 			std::shared_lock locker(_callbackDataMutex);
@@ -411,7 +489,9 @@ public:
 			"404 not found",	// url not found
 			"ssl routines::tlsv1 alert internal error", // se si verifica questo error AND il prossimo, restart: combinazione di errori irreversibili
 			"unable to open resource",
-			"Segment .* failed too many times, skipping", // restart: errore irreversibile
+			// i pattern sono confrontati con find (non regex): '.*' non funzionerebbe.
+			// [hls @ 0x...] Segment 123 of playlist 0 failed too many times, skipping
+			"failed too many times, skipping", // restart: errore irreversibile
 
 			// warnings
 			"Resumed reading at pts" // [aist#0:1/aac @ 0x63698b03fcc0] Resumed reading at pts 9.752 with rate 1.050 after a lag of 0.321s
@@ -534,6 +614,14 @@ public:
 
 		static constexpr auto _ioEndOfFileTimeWindow = std::chrono::seconds(10);
 		std::deque<std::chrono::steady_clock::time_point> _ioEndOfFile;
+
+		// 'Resumed reading at pts X with rate R after a lag of Ys': ultimo lag/pts ricevuti e quando
+		double _readRateLagSeconds{};
+		double _readRateLagPts{};
+		std::optional<std::chrono::steady_clock::time_point> _readRateLagTime;
+		// throttle della memorizzazione in _errorMessages dei messaggi 'Resumed reading at pts'
+		static constexpr auto _readRateLagStoreInterval = std::chrono::seconds(10);
+		std::optional<std::chrono::steady_clock::time_point> _lastReadRateLagStoredTime;
 
 		std::optional<int32_t> _signal{};
 

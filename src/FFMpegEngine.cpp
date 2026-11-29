@@ -330,12 +330,14 @@ void FFMpegEngine::ffmpegLineCallback(const  std::string_view& ffmpegLine)
 					if (auto patternLower = StringUtils::lowerCase(pattern);
 						ffmpegLineLower.find(patternLower) != std::string::npos)
 					{
-						callbackData->pushErrorMessage(std::format("{} {}: {}",
+						// pushErrorMessage ritorna false se il messaggio è stato scartato (throttle, es. 'Resumed reading at pts'):
+						// in questo caso evitiamo anche il LOG_ERROR. La riga viene comunque scritta sul file di log di ffmpeg (sotto)
+						if (callbackData->pushErrorMessage(std::format("{} {}: {}",
 							Datetime::nowLocalTime("%Y-%m-%d %H:%M:%S.", true),
-							pattern, ffmpegLine));
-						LOG_ERROR("ffmpegLineCallback, {} detected"
-							"{}"
-							", ffmpegLine: {}", pattern, _referenceToLog, ffmpegLine);
+							pattern, ffmpegLine)))
+							LOG_ERROR("ffmpegLineCallback, {} detected"
+								"{}"
+								", ffmpegLine: {}", pattern, _referenceToLog, ffmpegLine);
 						errorOrWarning = true;
 						if (callbackData->_ffmpegOutputLogFile)
 						{
