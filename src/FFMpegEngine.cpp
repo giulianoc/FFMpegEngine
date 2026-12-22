@@ -750,7 +750,7 @@ FFMpegEngine::Input& FFMpegEngine::addSrtInput(const  std::string_view& target, 
 
 FFMpegEngine::Input& FFMpegEngine::addUdpInput(const  std::string_view& target,  std::optional<int> listenTimeoutMilliSeconds) {
 	if (listenTimeoutMilliSeconds)
-		return addInput(std::format("udp://{}?timeout=", target, *listenTimeoutMilliSeconds * 1000));
+		return addInput(std::format("udp://{}?timeout={}", target, *listenTimeoutMilliSeconds * 1000));
 	return addInput(std::format("udp://{}", target));
 }
 
